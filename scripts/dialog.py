@@ -4,7 +4,7 @@ MOVIROO — scripts/dialog.py
 Mode dialogue interactif :
   1. Lit la saisie utilisateur (texte ou voix à venir)
   2. Extrait les entités via le modèle spaCy (ou BERT si dispo)
-  3. Pose des questions vocales pour les champs manquants
+  3. Pose des questions vocales pour les champs manquants (UNE SEULE FOIS)
   4. Confirme la réservation en langue détectée
   5. Synthèse vocale multilingue via pyttsx3
 
@@ -17,6 +17,7 @@ Usage:
 import sys
 import json
 import argparse
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,63 +26,92 @@ sys.path.insert(0, str(ROOT))
 from config.normalization import postprocess
 from config.knowledge     import LANG_MARKERS, GOLD_EXAMPLES
 
+
 # ─────────────────────────────────────────────────────────────
 # TTS ENGINE
 # ─────────────────────────────────────────────────────────────
 
+# Mapping langue → hints de voix (module-level, partagé)
+LANG_VOICE_HINTS = {
+    "FR": ["french", "fr_", "fr-", "français", "amelie", "thomas"],
+    "EN": ["english", "en_", "en-", "david", "zira", "alex"],
+    "AR": ["arabic", "ar_", "ar-", "عربي"],
+    "TN": ["french", "fr_", "arabic"],
+}
+
+
+def _speak_in_thread(text: str, lang: str) -> None:
+    """
+    Lance pyttsx3 dans un thread ISOLÉ à chaque appel.
+    Chaque appel crée sa propre instance → pas de blocage inter-appels.
+    t.join() bloque jusqu'à la fin de la parole avant de continuer.
+    """
+    def _run():
+        try:
+            import pyttsx3
+            engine = pyttsx3.init()
+            engine.setProperty("rate", 160)
+            voices = engine.getProperty("voices") or []
+
+            hints    = LANG_VOICE_HINTS.get(lang, ["french", "english"])
+            voice_id = None
+            for voice in voices:
+                name_low  = voice.name.lower()
+                langs_low = [
+                    l.lower() if isinstance(l, str) else ""
+                    for l in (voice.languages or [])
+                ]
+                for hint in hints:
+                    if hint in name_low or any(hint in l for l in langs_low):
+                        voice_id = voice.id
+                        break
+                if voice_id:
+                    break
+
+            if not voice_id and voices:
+                voice_id = voices[0].id
+            if voice_id:
+                engine.setProperty("voice", voice_id)
+
+            engine.say(text)
+            engine.runAndWait()
+            engine.stop()
+
+        except Exception as e:
+            print(f"⚠  TTS erreur : {e}")
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join()   # attend la fin avant de rendre la main
+
+
 class TTSEngine:
     """Moteur de synthèse vocale multilingue via pyttsx3."""
 
-    # Mapping langue détectée → pattern de voix à chercher
-    LANG_VOICE_HINTS = {
-        "FR": ["french", "fr_", "fr-", "français", "amelie", "thomas"],
-        "EN": ["english", "en_", "en-", "david", "zira", "alex"],
-        "AR": ["arabic", "ar_", "ar-", "عربي"],
-        "TN": ["french", "fr_", "arabic"],   # tunisien : fallback FR puis AR
-    }
-
     def __init__(self, enabled: bool = True):
         self.enabled = enabled
-        self._engine = None
         self._voices = []
         if enabled:
-            self._init_engine()
+            self._check_available()
 
-    def _init_engine(self):
+    def _check_available(self):
         try:
             import pyttsx3
-            self._engine = pyttsx3.init()
-            self._voices = self._engine.getProperty("voices")
-            self._engine.setProperty("rate", 160)
-            print(f"🔊 TTS initialisé — {len(self._voices)} voix disponibles")
+            engine = pyttsx3.init()
+            self._voices = engine.getProperty("voices") or []
+            engine.stop()
+            print(f"🔊 TTS disponible — {len(self._voices)} voix détectées")
         except Exception as e:
             print(f"⚠  TTS non disponible : {e}")
             self.enabled = False
 
-    def _find_voice(self, lang: str) -> str | None:
-        """Retourne l'ID de la voix la plus adaptée à la langue."""
-        hints = self.LANG_VOICE_HINTS.get(lang, ["french", "english"])
-        for voice in self._voices:
-            name_low = voice.name.lower()
-            langs_low = [l.lower() if isinstance(l, str) else "" for l in (voice.languages or [])]
-            for hint in hints:
-                if hint in name_low or any(hint in l for l in langs_low):
-                    return voice.id
-        # Fallback : première voix disponible
-        return self._voices[0].id if self._voices else None
-
     def speak(self, text: str, lang: str = "FR") -> None:
-        """Synthèse vocale. Ne fait rien si TTS désactivé."""
-        if not self.enabled or not self._engine:
+        """Synthèse vocale dans un thread isolé — fonctionne à chaque appel."""
+        if not self.enabled:
             return
-        voice_id = self._find_voice(lang)
-        if voice_id:
-            self._engine.setProperty("voice", voice_id)
-        self._engine.say(text)
-        self._engine.runAndWait()
+        _speak_in_thread(text, lang)
 
     def list_voices(self) -> None:
-        """Affiche les voix disponibles (debug)."""
         for v in self._voices:
             print(f"  [{v.id}] {v.name}  langs={v.languages}")
 
@@ -93,7 +123,6 @@ class TTSEngine:
 def detect_language(text: str) -> str:
     """
     Détection de langue pilotée par LANG_MARKERS (config/knowledge.py).
-    Score = nb de trigger words de chaque langue présents dans le texte.
     Retourne : 'TN' | 'FR' | 'EN' | 'AR'
     """
     t = text.lower()
@@ -104,15 +133,11 @@ def detect_language(text: str) -> str:
     best_lang  = max(scores, key=scores.get)
     best_score = scores[best_lang]
 
-    # Tie-break TN vs AR : si arabique présent, préférer AR
     if best_score == 0:
-        # Aucun marker connu → heuristique script
         if any("\u0600" <= c <= "\u06ff" for c in text):
             return "AR"
-        return "FR"   # défaut latin
+        return "FR"
 
-    # TN et AR peuvent avoir les mêmes scores sur des mots partagés
-    # → si présence de caractères arabes, AR prioritaire sauf si TN a plus
     if best_lang == "AR" and scores["TN"] >= scores["AR"]:
         best_lang = "TN"
 
@@ -168,7 +193,7 @@ class NERModel:
 
     def __init__(self, model_type: str = "spacy"):
         self.model_type = model_type
-        self._nlp = None
+        self._nlp  = None
         self._pipe = None
         self._load()
 
@@ -220,7 +245,7 @@ class NERModel:
 class DialogManager:
     """
     Gère le dialogue multi-tour pour collecter les 4 champs.
-    Pose des questions vocales pour les champs manquants.
+    Chaque question posée UNE SEULE FOIS — texte + voix.
     """
 
     SEP = "─" * 60
@@ -229,12 +254,14 @@ class DialogManager:
         self.ner = ner
         self.tts = tts
 
-    # ── Utilitaires ──────────────────────────────────────────
-
     def _ask(self, field: str, lang: str) -> str:
+        """
+        Affiche la question ET la dit à voix haute (thread isolé),
+        puis attend la saisie. Appelée UNE SEULE FOIS par champ.
+        """
         question = QUESTIONS[field][lang]
         print(f"\n❓  {question}")
-        self.tts.speak(question, lang)
+        self.tts.speak(question, lang)    # thread isolé, bloquant jusqu'à fin
         return input("   > ").strip()
 
     def _confirm(self, result: dict, lang: str) -> None:
@@ -258,29 +285,21 @@ class DialogManager:
             print(f"  ⚠  Manquants   : {', '.join(result['missing_fields'])}")
         print(f"{'─'*40}")
 
-    # ── Tour principal ───────────────────────────────────────
-
     def run_once(self, user_input: str) -> dict:
-        """
-        Traite un message utilisateur, pose des questions pour
-        les champs manquants, retourne le résultat final.
-        """
         lang = detect_language(user_input)
         print(f"🌐 Langue détectée : {lang}")
 
         result = self.ner.predict(user_input)
         self._print_result(result)
 
-        # ── Questions pour les champs manquants ──────────────
+        # ── Une seule question par champ manquant ─────────────────────
         for field in list(result.get("missing_fields", [])):
-            answer = self._ask(field, lang)
+            answer = self._ask(field, lang)   # UNE FOIS — pas de retry
             if answer:
-                # On re-prédit sur la réponse partielle
                 partial = self.ner.predict(answer)
                 if partial.get(field):
                     result[field] = partial[field]
                 else:
-                    # Fallback : utiliser directement la réponse brute
                     from config.normalization import (
                         normalize_date, normalize_time, normalize_location
                     )
@@ -290,8 +309,9 @@ class DialogManager:
                         result["time"] = normalize_time(answer)
                     elif field == "destination":
                         result["destination"] = normalize_location(answer)
+            # Pas de while — champ vide accepté, on passe au suivant
 
-        # ── Recalcul des champs manquants ────────────────────
+        # ── Recalcul final ─────────────────────────────────────────────
         result["missing_fields"] = [
             f for f in ["destination", "date", "time"] if not result.get(f)
         ]
@@ -300,12 +320,11 @@ class DialogManager:
             self._confirm(result, lang)
         else:
             warn = MISSING_WARN.get(lang, MISSING_WARN["FR"])
-            msg = warn.format(fields=", ".join(result["missing_fields"]))
+            msg  = warn.format(fields=", ".join(result["missing_fields"]))
             print(f"\n{msg}")
+            self.tts.speak(msg, lang)
 
         return result
-
-    # ── Boucle interactive ───────────────────────────────────
 
     def run_loop(self) -> None:
         print(f"\n{self.SEP}")
@@ -351,7 +370,7 @@ def main():
         tts.list_voices()
         return
 
-    ner = NERModel(model_type=args.model)
+    ner    = NERModel(model_type=args.model)
     dialog = DialogManager(ner=ner, tts=tts)
     dialog.run_loop()
 

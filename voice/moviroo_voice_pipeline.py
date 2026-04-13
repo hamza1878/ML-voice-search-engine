@@ -30,10 +30,6 @@ TRANSCRIPT_URL  = "https://api.assemblyai.com/v2/transcript"
 HEADERS         = {"authorization": ASSEMBLYAI_KEY}
 
 
-# ─────────────────────────────────────────────────────────
-# 1. TRANSCRIPTION  (AssemblyAI)
-# ─────────────────────────────────────────────────────────
-
 def upload_audio(file_path: str) -> str:
     """Upload an audio file → return hosted URL."""
     print(f"📤 Uploading: {file_path}")
