@@ -1,135 +1,425 @@
 """
-MOVIROO — main.py
-Point d'entrée principal du projet.
+MOVIROO — backend/main.py  (v6.0 — corrigé + hybride)
 
-Usage:
-    python main.py --mode dialog                        # dialogue interactif + TTS
-    python main.py --mode dialog --model bert           # avec BERT
-    python main.py --mode dialog --no-tts               # sans voix
-    python main.py --mode train --model spacy           # entraîner spaCy
-    python main.py --mode train --model bert            # fine-tuner BERT
-    python main.py --mode train --model spacy --augment 500
-    python main.py --mode augment --n 1000 --export     # générer des données
-    python main.py --mode test                          # lancer les tests
+Pipeline complet :
+  1. POST /transcribe  → faster-whisper → texte brut
+  2. Normalisation lang (whisper → "fr" / "ar" / "en" / "tn")
+  3. Détection intent : "taxi_booking" | "search"
+  4. Si taxi_booking  → hybrid_predict (BERT + spaCy) → NER → champs manquants → questions vocales
+  5. Si search        → retourne texte pour moteur de recherche
+  6. POST /answer     → réponse vocale pour un champ manquant (contexte fusionné)
+  7. POST /dialog     → texte direct (debug / test)
 """
 
+import os
 import sys
-import argparse
+import tempfile
+import logging
 from pathlib import Path
+from typing import Optional
 
-ROOT = Path(__file__).resolve().parent
+from faster_whisper import WhisperModel
+import uvicorn
+from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+# ── Import du modèle hybride BERT + spaCy ──────────────────
+from scripts.hybrid import hybrid_predict, _load_spacy, _load_bert
 
 # ─────────────────────────────────────────────────────────────
-# MODES
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+logger = logging.getLogger(__name__)
+
+app = FastAPI(title="MOVIROO API", version="6.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ── Chargement des modèles une seule fois au démarrage ───────
+WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL", "small")
+whisper_model = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
+logger.info("Whisper ✓  (model=%s)", WHISPER_MODEL_SIZE)
+
+_nlp  = _load_spacy()
+logger.info("spaCy ✓")
+
+_pipe = _load_bert()
+logger.info("BERT ✓")
+
+ALLOWED_EXTENSIONS = {".wav", ".mp3", ".m4a", ".ogg", ".webm", ".flac", ".mp4"}
+
+# ── Mapping langue Whisper → code ISO 2 lettres ─────────────
+_LANG_MAP = {
+    "arabic":   "ar",
+    "french":   "fr",
+    "english":  "en",
+    "tunisian": "tn",
+}
+
+# ── Mots-clés pour la détection d'intent ────────────────────
+TAXI_KEYWORDS = {
+    "fr": ["taxi", "aller", "départ", "destination", "réserver", "réservation",
+           "amène", "conduis", "vers", "depuis", "de ", "à "],
+    "ar": ["تاكسي", "اذهب", "أريد", "وصول", "مغادرة", "إلى", "من"],
+    "en": ["taxi", "cab", "ride", "go to", "take me", "from", "to", "book"],
+    "tn": ["taxi", "nemchi", "nroh", "wين", "men", "lel", "nheb", "bech", "roh"],
+}
+
+# ── Questions par champ et par langue ───────────────────────
+QUESTIONS = {
+    "destination": {
+        "fr": "Où souhaitez-vous aller ?",
+        "ar": "إلى أين تريد الذهاب ؟",
+        "en": "Where would you like to go?",
+        "tn": "Wين تحب تمشي ؟",
+    },
+    "departure": {
+        "fr": "D'où partez-vous ?",
+        "ar": "من أين تنطلق ؟",
+        "en": "Where are you departing from?",
+        "tn": "Mnين تنطلق ؟",
+    },
+    "date": {
+        "fr": "Quelle date souhaitez-vous ?",
+        "ar": "ما هو تاريخ الرحلة ؟",
+        "en": "What date would you like?",
+        "tn": "Enti فاش تحب تمشي ؟",
+    },
+    "time": {
+        "fr": "À quelle heure ?",
+        "ar": "في أي وقت ؟",
+        "en": "At what time?",
+        "tn": "Wقتاش بالضبط ؟",
+    },
+}
+
+CONFIRMATIONS = {
+    "fr": "Taxi de {departure} vers {destination} le {date} à {time}. Confirmez-vous ?",
+    "ar": "تاكسي من {departure} إلى {destination} يوم {date} في {time}. هل تؤكد ؟",
+    "en": "Taxi from {departure} to {destination} on {date} at {time}. Do you confirm?",
+    "tn": "Taxi من {departure} لـ {destination} يوم {date} في {time}. تأكد ؟",
+}
+
+DEFAULT_DEPARTURE = "current_location"
+
+
+# ─────────────────────────────────────────────────────────────
+# Helpers
 # ─────────────────────────────────────────────────────────────
 
-def mode_dialog(args):
-    from scripts.dialog import NERModel, TTSEngine, DialogManager
-    tts = TTSEngine(enabled=not args.no_tts)
-    ner = NERModel(model_type=args.model)
-    DialogManager(ner=ner, tts=tts).run_loop()
+def normalize_lang(whisper_lang: str) -> str:
+    """
+    Normalise le code langue renvoyé par Whisper vers un code ISO 2 lettres.
+    Whisper peut renvoyer "arabic", "ar", "french", "fr", etc.
+    Fallback → "fr".
+    """
+    if not whisper_lang:
+        return "fr"
+    key = whisper_lang.lower().strip()
+    # Essai direct (code 2 lettres déjà correct)
+    if len(key) == 2:
+        return key
+    # Essai via le mapping texte complet → code
+    return _LANG_MAP.get(key, key[:2])
 
 
-def mode_train(args):
-    from data.train_data import TRAIN_DATA
-    from scripts.augment import augment_dataset
-
-    data = list(TRAIN_DATA)
-    if args.augment > 0:
-        print(f"🔄 Augmentation : +{args.augment} exemples synthétiques...")
-        data = augment_dataset(data, n=args.augment)
-
-    if args.model == "spacy":
-        from scripts.train_spacy import train_spacy, evaluate
-        import random
-        random.seed(42)
-        random.shuffle(data)
-        split = int(len(data) * 0.8)
-        train_set, test_set = data[:split], data[split:]
-        print(f"📊 {len(train_set)} train | {len(test_set)} test")
-        nlp = train_spacy(train_set, n_iter=args.iter, output_path="models/spacy")
-        if test_set:
-            metrics = evaluate(nlp, test_set)
-            print(f"\n📈 P={metrics['precision']}  R={metrics['recall']}  F1={metrics['f1']}")
-
-    elif args.model == "bert":
-        from scripts.train_bert import train_bert
-        train_bert(data, output_dir="models/bert", epochs=args.epochs)
+def detect_intent(text: str, lang: str) -> str:
+    """
+    Retourne 'taxi_booking' si des mots-clés taxi sont détectés, sinon 'search'.
+    Vérifie les mots-clés de la langue détectée ET de l'anglais (fallback universel).
+    """
+    text_lower = text.lower()
+    keywords = TAXI_KEYWORDS.get(lang, []) + TAXI_KEYWORDS.get("en", [])
+    for kw in keywords:
+        if kw in text_lower:
+            return "taxi_booking"
+    return "search"
 
 
-def mode_augment(args):
-    from scripts.augment import augment_dataset, export_json, export_csv, dataset_stats
-    from data.train_data import TRAIN_DATA
+def extract_entities(text: str) -> dict:
+    """
+    Appelle le pipeline hybride BERT + spaCy, applique la normalisation,
+    puis calcule missing_fields.
+    Si departure n'est pas détecté → on met DEFAULT_DEPARTURE (current_location).
+    """
+    result = hybrid_predict(text, nlp=_nlp, pipe=_pipe)
 
-    langs = [args.lang.upper()] if args.lang else None
-    augmented = augment_dataset(TRAIN_DATA, n=args.n, langs=langs, seed=args.seed)
-    dataset_stats(augmented, "Dataset augmenté")
+    # Heuristique : si pas de départ détecté, on part du lieu courant
+    if not result.get("departure"):
+        result["departure"] = DEFAULT_DEPARTURE
 
-    if args.export:
-        out = ROOT / "data" / "augmented"
-        out.mkdir(exist_ok=True)
-        export_json(augmented, out / "augmented.json")
-        export_csv(augmented,  out / "augmented.csv")
-        print(f"✅  Exporté dans {out}/")
+    result["missing_fields"] = [
+        f for f in ["destination", "departure", "date", "time"]
+        if not result.get(f)
+    ]
+    return result
 
 
-def mode_test(_args):
-    import subprocess
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "tests/", "-v"],
-        cwd=ROOT
+def build_confirmation(entities: dict, lang: str) -> Optional[str]:
+    """Retourne la phrase de confirmation si tous les champs sont remplis."""
+    if entities.get("missing_fields"):
+        return None
+    tpl = CONFIRMATIONS.get(lang, CONFIRMATIONS["fr"])
+    return tpl.format(
+        departure=entities.get("departure")    or DEFAULT_DEPARTURE,
+        destination=entities.get("destination") or "?",
+        date=entities.get("date")               or "?",
+        time=entities.get("time")               or "?",
     )
-    sys.exit(result.returncode)
+
+
+def build_next_question(missing: list, lang: str) -> Optional[dict]:
+    """
+    Retourne le prochain champ manquant et la question à poser.
+    Une seule question à la fois (missing[0]).
+    """
+    if not missing:
+        return None
+    field = missing[0]
+    lang_questions = QUESTIONS.get(field, {})
+    question = lang_questions.get(lang) or lang_questions.get("fr", "?")
+    return {"field": field, "question": question}
+
+
+async def _transcribe_file(file: UploadFile) -> tuple[str, str]:
+    """
+    Sauvegarde le fichier audio dans un temp, le transcrit avec Whisper,
+    retourne (texte_brut, langue_normalisée).
+    """
+    suffix = Path(file.filename or "audio.wav").suffix.lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise HTTPException(415, f"Format non supporté : {suffix}")
+
+    audio_bytes = await file.read()
+    if not audio_bytes:
+        raise HTTPException(400, "Fichier audio vide")
+    if len(audio_bytes) > 100 * 1024 * 1024:
+        raise HTTPException(413, "Fichier trop grand (max 100 MB)")
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(audio_bytes)
+            tmp_path = tmp.name
+
+        segments, info = whisper_model.transcribe(
+            tmp_path,
+            language=None,          # détection automatique de la langue
+            task="transcribe",
+            beam_size=5,
+            temperature=0,
+            vad_filter=False,
+            condition_on_previous_text=False,
+        )
+        raw_text = "".join(seg.text for seg in segments).strip()
+        lang = normalize_lang(info.language)
+        return raw_text, lang
+
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
 
 # ─────────────────────────────────────────────────────────────
-# CLI
+# GET /health
 # ─────────────────────────────────────────────────────────────
-
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        description="MOVIROO — NER Taxi Multilingue",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=__doc__,
-    )
-    p.add_argument("--mode",    required=True,
-                   choices=["dialog", "train", "augment", "test"],
-                   help="Mode d'exécution")
-    p.add_argument("--model",   default="spacy",
-                   choices=["spacy", "bert"],
-                   help="Modèle NER (défaut: spacy)")
-    p.add_argument("--augment", type=int, default=0,
-                   help="Nb d'exemples synthétiques à ajouter")
-    p.add_argument("--iter",    type=int, default=150,
-                   help="Itérations spaCy (défaut: 150)")
-    p.add_argument("--epochs",  type=int, default=10,
-                   help="Époques BERT (défaut: 10)")
-    p.add_argument("--n",       type=int, default=500,
-                   help="Nb d'exemples pour --mode augment")
-    p.add_argument("--lang",    default=None,
-                   help="Langue cible pour augmentation (TN/FR/EN/AR)")
-    p.add_argument("--seed",    type=int, default=42)
-    p.add_argument("--export",  action="store_true",
-                   help="Exporter les données augmentées")
-    p.add_argument("--no-tts",  action="store_true",
-                   help="Désactiver la synthèse vocale")
-    return p
-
-
-def main():
-    parser = build_parser()
-    args = parser.parse_args()
-
-    MODES = {
-        "dialog":  mode_dialog,
-        "train":   mode_train,
-        "augment": mode_augment,
-        "test":    mode_test,
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "whisper": WHISPER_MODEL_SIZE,
+        "ner": "hybrid (BERT + spaCy)",
     }
-    MODES[args.mode](args)
 
 
+# ─────────────────────────────────────────────────────────────
+# POST /transcribe  — point d'entrée principal
+# ─────────────────────────────────────────────────────────────
+@app.post("/transcribe")
+async def transcribe(file: UploadFile = File(...)):
+    """
+    Reçoit un fichier audio, retourne :
+    {
+      "text":           "phrase brute",
+      "language":       "fr" | "ar" | "en" | "tn",
+      "intent":         "taxi_booking" | "search",
+
+      // Si intent == "search" :
+      "search_query":   "phrase pour moteur de recherche",
+
+      // Si intent == "taxi_booking" :
+      "destination":    "Tunis" | null,
+      "departure":      "Sfax" | "current_location" | null,
+      "date":           "demain" | null,
+      "time":           "08:00" | null,
+      "missing_fields": ["date", "time"],
+      "next_question":  { "field": "date", "question": "Quelle date ?" },
+      "confirmation":   "Taxi de … | null
+    }
+    """
+    try:
+        raw_text, lang = await _transcribe_file(file)
+        logger.info("Whisper: lang=%s | '%s'", lang, raw_text[:80])
+
+        intent = detect_intent(raw_text, lang)
+        logger.info("Intent: %s", intent)
+
+        response: dict = {
+            "text":     raw_text,
+            "language": lang,
+            "intent":   intent,
+        }
+
+        if intent == "search":
+            response["search_query"] = raw_text.strip()
+        else:
+            entities = extract_entities(raw_text)
+            response.update({
+                "destination":   entities.get("destination"),
+                "departure":     entities.get("departure"),
+                "date":          entities.get("date"),
+                "time":          entities.get("time"),
+                "missing_fields": entities.get("missing_fields", []),
+                "next_question": build_next_question(entities.get("missing_fields", []), lang),
+                "confirmation":  build_confirmation(entities, lang),
+            })
+
+        logger.info("Response: %s", response)
+        return JSONResponse(content=response)
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Pipeline error")
+        raise HTTPException(500, str(exc))
+
+
+# ─────────────────────────────────────────────────────────────
+# POST /answer  — réponse vocale pour un champ manquant
+# ─────────────────────────────────────────────────────────────
+@app.post("/answer")
+async def answer_missing_field(
+    file: UploadFile = File(...),
+    field: str       = "destination",   # champ attendu (query param)
+    language: str    = "fr",
+    # Contexte déjà collecté (envoyé par le frontend comme query params)
+    destination: Optional[str] = None,
+    departure:   Optional[str] = None,
+    date:        Optional[str] = None,
+    time:        Optional[str] = None,
+):
+    """
+    L'utilisateur répond vocalement à une question sur un champ manquant.
+    On transcrit + on extrait le champ attendu via le pipeline hybride.
+    On fusionne avec le contexte existant et on retourne le même format
+    que /transcribe (intent=taxi_booking).
+    """
+    try:
+        raw_text, detected_lang = await _transcribe_file(file)
+        logger.info("Answer for field=%s: '%s'", field, raw_text)
+
+        # On privilégie la langue envoyée par le frontend (déjà connue)
+        lang = language[:2].lower() if language else detected_lang
+
+        # Extraction du champ attendu via le pipeline hybride
+        entities = extract_entities(raw_text)
+
+        # Valeur du champ attendu :
+        # 1. Ce que le NER a trouvé pour ce champ
+        # 2. Sinon, tout le texte transcrit (fallback)
+        value = entities.get(field) or raw_text.strip()
+
+        # Fusion avec le contexte existant (priorité : contexte déjà connu)
+        merged = {
+            "destination": destination or entities.get("destination"),
+            "departure":   departure   or entities.get("departure") or DEFAULT_DEPARTURE,
+            "date":        date        or entities.get("date"),
+            "time":        time        or entities.get("time"),
+        }
+        # Forcer la valeur du champ qui vient d'être répondu
+        merged[field] = value
+
+        merged["missing_fields"] = [
+            f for f in ["destination", "departure", "date", "time"]
+            if not merged.get(f)
+        ]
+
+        return JSONResponse(content={
+            "text":           raw_text,
+            "language":       lang,
+            "intent":         "taxi_booking",
+            "destination":    merged["destination"],
+            "departure":      merged["departure"],
+            "date":           merged["date"],
+            "time":           merged["time"],
+            "missing_fields": merged["missing_fields"],
+            "next_question":  build_next_question(merged["missing_fields"], lang),
+            "confirmation":   build_confirmation(merged, lang),
+        })
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Answer error")
+        raise HTTPException(500, str(exc))
+
+
+# ─────────────────────────────────────────────────────────────
+# POST /dialog  — texte direct (debug / test sans audio)
+# ─────────────────────────────────────────────────────────────
+class DialogPayload(BaseModel):
+    text:     str
+    language: str = "fr"
+
+
+@app.post("/dialog")
+async def dialog_text(payload: DialogPayload):
+    """
+    Endpoint de test : envoyer du texte directement sans audio.
+    Utile pour déboguer le NER et la détection d'intent.
+    """
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(400, "Le champ 'text' est requis")
+
+    lang   = payload.language[:2].lower()
+    intent = detect_intent(text, lang)
+
+    if intent == "search":
+        return JSONResponse({
+            "text":         text,
+            "language":     lang,
+            "intent":       "search",
+            "search_query": text,
+        })
+
+    entities = extract_entities(text)
+    return JSONResponse({
+        "text":           text,
+        "language":       lang,
+        "intent":         "taxi_booking",
+        "destination":    entities.get("destination"),
+        "departure":      entities.get("departure"),
+        "date":           entities.get("date"),
+        "time":           entities.get("time"),
+        "missing_fields": entities.get("missing_fields", []),
+        "next_question":  build_next_question(entities.get("missing_fields", []), lang),
+        "confirmation":   build_confirmation(entities, lang),
+    })
+
+
+# ─────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    main()
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False)
